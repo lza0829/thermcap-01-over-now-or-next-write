@@ -1,0 +1,14 @@
+name: thermcap
+
+services:
+  api:
+    build: ./backend
+    ports: ["12800:12800"]
+    environment:
+      THERMCAP_DB: /data/thermcap.db
+    volumes:
+      - ./data:/data
+  web:
+    build: ./frontend
+    ports: ["7800:80"]
+    depends_on: [api]
