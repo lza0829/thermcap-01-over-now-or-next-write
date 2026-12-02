@@ -26,6 +26,12 @@ def db():
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         '''
@@ -111,5 +117,23 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        CREATE TABLE IF NOT EXISTS thermal_snapshot (
+          board_id INTEGER PRIMARY KEY,
+          window_no INTEGER NOT NULL DEFAULT 0,
+          max_c REAL NOT NULL DEFAULT 0,
+          tier TEXT NOT NULL DEFAULT '全速',
+          over TEXT NOT NULL DEFAULT '否',
+          policy TEXT NOT NULL DEFAULT '过阈当下',
+          at TEXT NOT NULL DEFAULT ''
+        );
         '''
     )
+    # 旧库升级：保留原有列，只补新列。
+    _ensure_column(conn, "write_log", "max_seen", "REAL")
+    _ensure_column(conn, "write_log", "window_no", "INTEGER")
+    _ensure_column(conn, "events", "window_no", "INTEGER")
+    _ensure_column(conn, "inflight", "window_no", "INTEGER")
+    _ensure_column(conn, "inflight", "max_at_start", "REAL")
+    _ensure_column(conn, "inflight", "probes_at_start", "TEXT")
+    _ensure_column(conn, "inflight", "budget_at_start", "INTEGER")
+    _ensure_column(conn, "inflight", "store_at_start", "TEXT")

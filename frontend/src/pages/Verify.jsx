@@ -9,13 +9,14 @@ export default function Verify() {
   return (
     <div>
       <h1>烫核</h1>
-      <p className="lead">探温、档位、预算、冷却投影放在一屏。听册还是听实测，题面再钉。</p>
+      <p className="lead">探温、档位、预算同窗冻结：听法为“过阈当下”，三处对拍只支持一种口径。</p>
       {err && <div className="err">{err}</div>}
       <div className="grid">
         <div className="card"><h2>档位</h2><div className="metric">{data?.档位 ?? "-"}</div></div>
         <div className="card"><h2>最高℃</h2><div className="metric">{data?.最高?.toFixed?.(1) ?? "-"}</div></div>
         <div className="card"><h2>预算</h2><div className="metric">{data?.预算 ? `${data.预算[0]}/${data.预算[1]}` : "-"}</div></div>
       </div>
+      <div className="muted" style={{ marginTop: 8 }}>听法 {data?.听法 ?? "-"} · 过阈 {data?.过阈 ?? "-"} · 窗 {data?.窗 ?? "-"}</div>
       <div className="card" style={{ marginTop: 12 }}>
         <h2>投影</h2>
         <table>

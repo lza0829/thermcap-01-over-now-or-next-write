@@ -20,7 +20,7 @@ export default function Force() {
   return (
     <div>
       <h1>急冷</h1>
-      <p className="lead">强制降温并拉强风。急冷成功与档位恢复是否同票，题面再钉。</p>
+      <p className="lead">强制降温并拉强风。急冷只降温，不是过阈入口；过阈入口只有负载加压这一条。</p>
       {err && <div className="err">{err}</div>}
       <div className="grid">
         <div className="card"><h2>急冷标记</h2><div className="metric">{c.forced ?? "-"}</div></div>

@@ -3,6 +3,7 @@ import { api } from "../api";
 
 export default function Load() {
   const [data, setData] = useState(null);
+  const [last, setLast] = useState(null);
   const [delta, setDelta] = useState(8);
   const [err, setErr] = useState("");
   const load = () => api("/负载").then(setData).catch((e) => setErr(String(e.message || e)));
@@ -10,7 +11,8 @@ export default function Load() {
   const run = async (path) => {
     setErr("");
     try {
-      await api(path, { method: "POST", body: JSON.stringify({ delta_c: Number(delta) }) });
+      const r = await api(path, { method: "POST", body: JSON.stringify({ delta_c: Number(delta) }) });
+      setLast(r);
       await load();
     } catch (e) {
       setErr(String(e.message || e));
@@ -19,7 +21,7 @@ export default function Load() {
   return (
     <div>
       <h1>负载</h1>
-      <p className="lead">加压抬温，卸压降温。抬温后温规可能推动档位。</p>
+      <p className="lead">加压抬温，卸压降温。过阈这一下档位立刻离开全速，并冻结本刷新窗。</p>
       {err && <div className="err">{err}</div>}
       <div className="row">
         <input type="number" value={delta} onChange={(e) => setDelta(e.target.value)} />
@@ -27,6 +29,12 @@ export default function Load() {
         <button onClick={() => run("/负载/卸压")}>卸压</button>
         <button onClick={load}>刷新</button>
       </div>
+      {last && (
+        <div className="card" style={{ marginBottom: 12 }}>
+          <h2>最近加压回应</h2>
+          <div className="muted">测温最高 {last.最高?.toFixed?.(1) ?? "-"}℃ · 档位 {last.档位} · 过阈 {last.过阈} · 窗 {last.窗}</div>
+        </div>
+      )}
       <div className="card">
         <h2>加压记录</h2>
         <table>

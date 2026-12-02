@@ -45,6 +45,14 @@ class InflightFinishIn(BaseModel):
     success: bool = True
 
 
+def _refused(tier: str) -> str | None:
+    if tier == "停写":
+        return "失败:停写档"
+    if tier == "只读":
+        return "失败:只读档拒写"
+    return None
+
+
 @router.get("/探温")
 def list_probes():
     with db() as conn:
@@ -52,14 +60,31 @@ def list_probes():
         rows = conn.execute(
             "SELECT * FROM probes WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
-        return {"板芯": bid, "探头": [row_dict(r) for r in rows], "最高": th.max_probe_c(conn, bid)}
+        snap = th.read_snapshot(conn, bid)
+        return {
+            "板芯": bid,
+            "探头": [row_dict(r) for r in rows],
+            "最高": snap["max_c"],
+            "档位": snap["tier"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.get("/档位")
 def get_tier():
     with db() as conn:
         bid = th.active_board_id(conn)
-        return {"板芯": bid, "档位": th.get_tier(conn, bid)}
+        snap = th.read_snapshot(conn, bid)
+        return {
+            "板芯": bid,
+            "档位": snap["tier"],
+            "最高": snap["max_c"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.post("/档位/手动")
@@ -69,9 +94,14 @@ def set_tier_manual(body: TierIn):
         rules = th.get_rules(conn)
         if rules and rules["frozen"] == "是":
             raise HTTPException(400, "温规已冻结，拒手动改档")
+        if body.tier not in ("全速", "降频", "只读", "停写"):
+            raise HTTPException(400, "未知档位")
+        # 手动也不能把过阈的板芯压回全速：那是“未写就把档升走”的反向错账。
+        if body.tier == "全速" and th.is_over(conn, bid):
+            raise HTTPException(400, "过阈中拒手动回全速，先冷却到降档阈")
         th.set_tier(conn, bid, body.tier, "手动")
-        th.refresh_verify(conn, bid)
-        return {"板芯": bid, "档位": body.tier}
+        snap = th.commit_window(conn, bid, "手动改档")
+        return {"板芯": bid, "档位": snap["tier"], "最高": snap["max_c"], "窗": snap["window_no"]}
 
 
 @router.get("/许写")
@@ -91,36 +121,44 @@ def list_writes():
 def do_write(body: WriteIn):
     with db() as conn:
         bid = th.active_board_id(conn)
+        # 许写按下这一拍：先占本窗，再按“过阈当下”收口档位，之后按升档后的口径给回执。
+        window_no = th.next_window_no(conn, bid)
+        th.maybe_auto_tier(conn, bid, window_no)
         tier = th.get_tier(conn, bid)
         left, _cap = th.get_budget(conn, bid)
         rules = th.get_rules(conn)
         cost = int(rules["write_cost"]) if rules else 5
-        result = "成功"
-        if tier == "停写":
-            result = "失败:停写档"
-        elif tier == "只读":
-            result = "失败:只读档拒写"
+        snap = th.commit_window(conn, bid, "许写", window_no=window_no)
+        seen_max = snap["max_c"]
+        refused = _refused(tier)
+        if refused:
+            result = refused
         elif left < cost:
             result = "失败:预算不足"
         else:
-            left2 = left - cost
-            conn.execute(
-                "UPDATE budget SET points_left=? WHERE board_id=?", (left2, bid)
-            )
+            result = "成功"
+            left = left - cost
+            conn.execute("UPDATE budget SET points_left=? WHERE board_id=?", (left, bid))
             conn.execute(
                 "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
                 "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
                 (bid, "样本", body.payload),
             )
-            left = left2
         conn.execute(
-            "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, at) "
-            "VALUES (?,?,?,?,?,?)",
-            (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
+            "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, max_seen, window_no, at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (bid, body.payload, result, tier, left, seen_max, snap["window_no"], now()),
         )
-        th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
-        th.refresh_verify(conn, bid)
-        return {"结果": result, "档位": tier, "预算余": left}
+        th.add_event(conn, bid, "许写", f"{result}|{body.payload}|档={tier}|最高{seen_max:.1f}|窗{snap['window_no']}", snap["window_no"])
+        return {
+            "结果": result,
+            "档位": tier,
+            "预算余": left,
+            "最高": seen_max,
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.get("/负载")
@@ -147,14 +185,18 @@ def load_up(body: LoadIn):
             (bid, "加压", delta, "成功", now()),
         )
         th.add_event(conn, bid, "加压", f"+{delta}")
-        th.maybe_auto_tier(conn, bid)
-        # start cool clock if heated
         cool_sec = int(th.get_rules(conn)["cool_seconds"])
         conn.execute(
             "UPDATE cool_state SET remain_sec=? WHERE board_id=?", (cool_sec, bid)
         )
-        th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        snap = th.settle(conn, bid)
+        return {
+            "最高": snap["max_c"],
+            "档位": snap["tier"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.post("/负载/卸压")
@@ -171,9 +213,14 @@ def load_down(body: LoadIn):
             (bid, "卸压", -delta, "成功", now()),
         )
         th.add_event(conn, bid, "卸压", f"-{delta}")
-        th.maybe_auto_tier(conn, bid)
-        th.refresh_verify(conn, bid)
-        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+        snap = th.settle(conn, bid)
+        return {
+            "最高": snap["max_c"],
+            "档位": snap["tier"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.get("/冷却")
@@ -191,15 +238,20 @@ def cool_tick(body: CoolTickIn):
         row = conn.execute("SELECT remain_sec FROM cool_state WHERE board_id=?", (bid,)).fetchone()
         remain = max(0, int(row["remain_sec"]) - max(0, int(body.seconds)))
         conn.execute("UPDATE cool_state SET remain_sec=? WHERE board_id=?", (remain, bid))
-        # also gently cool temperature
         conn.execute(
             "UPDATE probes SET celsius = MAX(20.0, celsius - ?), at=? WHERE board_id=? AND alive='是'",
             (max(1.0, body.seconds * 0.4), now(), bid),
         )
-        th.maybe_auto_tier(conn, bid)
         th.add_event(conn, bid, "冷却滴答", f"剩余{remain}")
-        th.refresh_verify(conn, bid)
-        return {"剩余秒": remain, "档位": th.get_tier(conn, bid), "最高": th.max_probe_c(conn, bid)}
+        snap = th.settle(conn, bid)
+        return {
+            "剩余秒": remain,
+            "档位": snap["tier"],
+            "最高": snap["max_c"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
+        }
 
 
 @router.get("/预算")
@@ -268,8 +320,9 @@ def set_rules(body: RulesIn):
         conn.execute(f"UPDATE rules SET {', '.join(fields)} WHERE id=1", vals)
         bid = th.active_board_id(conn)
         th.add_event(conn, bid, "改温规", ",".join(fields))
-        th.refresh_verify(conn, bid)
-        return {"温规": row_dict(th.get_rules(conn))}
+        # 改动升档阈可能让已有高温当场过阈：按“过阈当下”收口并冻结本窗。
+        snap = th.settle(conn, bid)
+        return {"温规": row_dict(th.get_rules(conn)), "档位": snap["tier"], "最高": snap["max_c"], "窗": snap["window_no"]}
 
 
 @router.get("/烫迹")
@@ -296,22 +349,34 @@ def list_inflight():
 def inflight_start(body: InflightIn):
     with db() as conn:
         bid = th.active_board_id(conn)
-        tier = th.get_tier(conn, bid)
         cur = conn.execute(
             "SELECT id FROM inflight WHERE board_id=? AND state='在途' LIMIT 1", (bid,)
         ).fetchone()
         if cur:
             raise HTTPException(400, "已有半烫在途")
+        window_no = th.next_window_no(conn, bid)
+        th.maybe_auto_tier(conn, bid, window_no)
+        tier = th.get_tier(conn, bid)
+        snap = th.commit_window(conn, bid, "半烫开始", window_no=window_no)
+        probes_at_start = th.capture_probes(conn, bid)
+        budget_at_start = th.get_budget(conn, bid)[0]
+        store_row = conn.execute(
+            "SELECT value FROM store_kv WHERE board_id=? AND key='样本'", (bid,)
+        ).fetchone()
+        store_at_start = store_row["value"] if store_row else None
         conn.execute(
-            "INSERT INTO inflight(board_id, payload, state, tier_at_start, at) VALUES (?,?,?,?,?)",
-            (bid, body.payload, "在途", tier, now()),
+            "INSERT INTO inflight(board_id, payload, state, tier_at_start, max_at_start, window_no, "
+            "probes_at_start, budget_at_start, store_at_start, at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bid, body.payload, "在途", tier, snap["max_c"], snap["window_no"],
+             probes_at_start, budget_at_start, store_at_start, now()),
         )
-        th.add_event(conn, bid, "半烫开始", body.payload)
+        th.add_event(conn, bid, "半烫开始", f"{body.payload}|起档={tier}|最高{snap['max_c']:.1f}|窗{snap['window_no']}", snap["window_no"])
         th.refresh_verify(conn, bid)
         row = conn.execute(
             "SELECT * FROM inflight WHERE board_id=? AND state='在途'", (bid,)
         ).fetchone()
-        return row_dict(row)
+        return {**row_dict(row), "档位": tier, "最高": snap["max_c"], "窗": snap["window_no"]}
 
 
 @router.post("/半烫/收口")
@@ -323,51 +388,96 @@ def inflight_finish(body: InflightFinishIn):
             raise HTTPException(404, "半烫行不存在")
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
-        tier_now = th.get_tier(conn, bid)
-        if body.success:
-            # complete under current tier rules via write path semantics
-            left, _ = th.get_budget(conn, bid)
-            rules = th.get_rules(conn)
-            cost = int(rules["write_cost"])
-            if tier_now in ("只读", "停写"):
-                state = "失败收口"
-                detail = f"现档{tier_now}"
-            elif left < cost:
-                state = "失败收口"
-                detail = "预算不足"
-            else:
-                conn.execute(
-                    "UPDATE budget SET points_left=? WHERE board_id=?", (left - cost, bid)
-                )
+
+        # 半截水位：失败必须回到“半烫开始”那一刻（过阈前），档名与最高温同回。
+        before_tier = row["tier_at_start"]
+        before_probes = row["probes_at_start"]
+        before_budget = int(row["budget_at_start"] if row["budget_at_start"] is not None else th.get_budget(conn, bid)[0])
+        before_store = row["store_at_start"]
+        if before_probes is None:  # 旧库升级前起的半烫行没有留底，退到收口前快照
+            before_tier = th.get_tier(conn, bid)
+            before_probes = th.capture_probes(conn, bid)
+            before_store_row = conn.execute(
+                "SELECT value FROM store_kv WHERE board_id=? AND key='样本'", (bid,)
+            ).fetchone()
+            before_store = before_store_row["value"] if before_store_row else None
+
+        def rollback(reason: str):
+            conn.execute(
+                "UPDATE tier_state SET tier=?, at=? WHERE board_id=?",
+                (before_tier, now(), bid),
+            )
+            th.restore_probes(conn, bid, before_probes)
+            conn.execute(
+                "UPDATE budget SET points_left=? WHERE board_id=?", (before_budget, bid)
+            )
+            if before_store is not None:
                 conn.execute(
                     "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
                     "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
-                    (bid, "样本", row["payload"]),
+                    (bid, "样本", before_store),
                 )
-                state = "成功收口"
-                detail = f"起档{row['tier_at_start']}|现档{tier_now}"
-        else:
-            state = "回退"
-            detail = "主动失败"
-        conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
-        th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
-        th.refresh_verify(conn, bid)
-        return {"状态": state, "说明": detail, "现档": tier_now}
+            conn.execute("UPDATE inflight SET state=? WHERE id=?", ("回退", body.id))
+            th.add_event(conn, bid, "半烫回退", f"{reason}|回到过阈前档={before_tier}", row["window_no"])
+            snap = th.commit_window(conn, bid, "半烫回退")
+            return {
+                "状态": "回退",
+                "说明": reason,
+                "现档": snap["tier"],
+                "最高": snap["max_c"],
+                "过阈": snap["over"],
+                "窗": snap["window_no"],
+            }
+
+        window_no = th.next_window_no(conn, bid)
+        try:
+            # 收口这一拍先按“过阈当下”收档，再按升档后口径判定成功与否。
+            th.maybe_auto_tier(conn, bid, window_no)
+        except Exception:
+            return rollback("改档失败")
+
+        tier_now = th.get_tier(conn, bid)
+        if not body.success:
+            return rollback("主动失败")
+
+        left, _ = th.get_budget(conn, bid)
+        rules = th.get_rules(conn)
+        cost = int(rules["write_cost"])
+        if tier_now in ("只读", "停写"):
+            return rollback(f"现档{tier_now}")
+        if left < cost:
+            return rollback("预算不足")
+
+        conn.execute("UPDATE budget SET points_left=? WHERE board_id=?", (left - cost, bid))
+        conn.execute(
+            "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
+            "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
+            (bid, "样本", row["payload"]),
+        )
+        snap = th.commit_window(conn, bid, "半烫收口", window_no=window_no)
+        conn.execute("UPDATE inflight SET state=? WHERE id=?", ("成功收口", body.id))
+        detail = f"起档{row['tier_at_start']}|现档{tier_now}"
+        th.add_event(conn, bid, "半烫收口", f"成功收口|{detail}|最高{snap['max_c']:.1f}|窗{snap['window_no']}", snap["window_no"])
+        return {"状态": "成功收口", "说明": detail, "现档": tier_now, "最高": snap["max_c"], "窗": snap["window_no"]}
 
 
 @router.get("/烫核")
 def get_verify():
     with db() as conn:
         bid = th.active_board_id(conn)
-        th.refresh_verify(conn, bid)
+        snap = th.read_snapshot(conn, bid)
+        th.refresh_verify(conn, bid, snap)
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
         return {
             "板芯": bid,
             "投影": [row_dict(r) for r in rows],
-            "档位": th.get_tier(conn, bid),
-            "最高": th.max_probe_c(conn, bid),
+            "档位": snap["tier"],
+            "最高": snap["max_c"],
+            "过阈": snap["over"],
+            "听法": snap["policy"],
+            "窗": snap["window_no"],
             "预算": th.get_budget(conn, bid),
         }
 
@@ -377,7 +487,8 @@ def get_force_cool():
     with db() as conn:
         bid = th.active_board_id(conn)
         row = conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
-        return {"板芯": bid, "急冷": row_dict(row)}
+        snap = th.read_snapshot(conn, bid)
+        return {"板芯": bid, "急冷": row_dict(row), "档位": snap["tier"], "最高": snap["max_c"], "窗": snap["window_no"]}
 
 
 @router.post("/急冷")
@@ -392,12 +503,13 @@ def force_cool():
             "UPDATE probes SET celsius = MAX(20.0, celsius - 20.0), at=? WHERE board_id=? AND alive='是'",
             (now(), bid),
         )
-        th.maybe_auto_tier(conn, bid)
         th.add_event(conn, bid, "急冷", "强风")
-        th.refresh_verify(conn, bid)
+        snap = th.settle(conn, bid)
         return {
-            "最高": th.max_probe_c(conn, bid),
-            "档位": th.get_tier(conn, bid),
+            "最高": snap["max_c"],
+            "档位": snap["tier"],
+            "过阈": snap["over"],
+            "窗": snap["window_no"],
             "冷却": row_dict(
                 conn.execute("SELECT * FROM cool_state WHERE board_id=?", (bid,)).fetchone()
             ),

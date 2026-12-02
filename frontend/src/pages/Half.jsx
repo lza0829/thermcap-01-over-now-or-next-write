@@ -28,7 +28,7 @@ export default function Half() {
   return (
     <div>
       <h1>半烫</h1>
-      <p className="lead">降档过程中的在途写。收口时按现档还是起档，由题面钉。</p>
+      <p className="lead">降档过程中的在途写。收口按升档后现档判定；失败必须回到半烫开始时的档名与最高温。</p>
       {err && <div className="err">{err}</div>}
       <div className="row">
         <input value={payload} onChange={(e) => setPayload(e.target.value)} />
@@ -37,13 +37,15 @@ export default function Half() {
       </div>
       <div className="card">
         <table>
-          <thead><tr><th>载荷</th><th>状态</th><th>起档</th><th>操作</th></tr></thead>
+          <thead><tr><th>载荷</th><th>状态</th><th>起档</th><th>起窗</th><th>起测最高</th><th>操作</th></tr></thead>
           <tbody>
             {(data?.在途 || []).map((r) => (
               <tr key={r.id}>
                 <td>{r.payload}</td>
                 <td>{r.state}</td>
                 <td>{r.tier_at_start}</td>
+                <td>{r.window_no ?? "-"}</td>
+                <td>{r.max_at_start?.toFixed?.(1) ?? "-"}</td>
                 <td>
                   {r.state === "在途" && (
                     <>

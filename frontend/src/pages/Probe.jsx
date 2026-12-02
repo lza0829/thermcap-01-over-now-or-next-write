@@ -11,14 +11,15 @@ export default function Probe() {
   return (
     <div>
       <h1>探温</h1>
-      <p className="lead">看各探头当前温度。过阈要不要改档，是后面档位页的事。</p>
+      <p className="lead">看各探头当前温度。过阈这一下就改档：本页、档位页、烫迹页共用同一个刷新窗。</p>
       {err && <div className="err">{err}</div>}
       <div className="grid">
         <div className="card">
           <h2>最高℃</h2>
           <div className="metric">{max?.toFixed?.(1) ?? "-"}</div>
           <div className="bar" style={{ marginTop: 10 }}><i style={{ width: `${pct}%` }} /></div>
-          <div className="muted" style={{ marginTop: 8 }}>板芯 {data?.板芯 ?? "-"}</div>
+          <div className="muted" style={{ marginTop: 8 }}>板芯 {data?.板芯 ?? "-"} · 窗 {data?.窗 ?? "-"}</div>
+          <div className="muted">听法 {data?.听法 ?? "-"} · 过阈 {data?.过阈 ?? "-"} · 档名 {data?.档位 ?? "-"}</div>
         </div>
         {(data?.探头 || []).map((p) => (
           <div className="card" key={p.id}>

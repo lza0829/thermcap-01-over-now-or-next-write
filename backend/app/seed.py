@@ -1,7 +1,7 @@
 from __future__ import annotations
 from app.db import db, init_schema
 from app.services.common import now
-from app.services.thermal import refresh_verify
+from app.services.thermal import commit_window, refresh_verify, startup_reconcile
 
 
 def seed_if_empty() -> None:
@@ -9,6 +9,8 @@ def seed_if_empty() -> None:
         init_schema(conn)
         n = conn.execute("SELECT COUNT(*) AS c FROM boards").fetchone()["c"]
         if n:
+            # 已有库：按“过阈当下”对齐档位，并把首屏的刷新窗冻结出来。
+            startup_reconcile(conn)
             return
         conn.execute("INSERT INTO boards(id, name, active) VALUES (1, '主芯', '是')")
         conn.execute("INSERT INTO boards(id, name, active) VALUES (2, '副芯', '否')")
@@ -48,3 +50,5 @@ def seed_if_empty() -> None:
         )
         refresh_verify(conn, 1)
         refresh_verify(conn, 2)
+        commit_window(conn, 1, "种子")
+        commit_window(conn, 2, "种子")
